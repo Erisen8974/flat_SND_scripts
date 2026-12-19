@@ -508,14 +508,40 @@ function make_calling_conventions(callingConventions)
     return luanet.enum(CallingConventions, flags)
 end
 
+function resolve_type_or_typename(type_or_name)
+    if type(type_or_name) == 'string' then
+        return Type.GetType(type_or_name)
+    elseif type(type_or_name) == 'userdata' then
+        return type_or_name
+    else
+        error("Invalid type or name", "expected string or userdata, got", type(type_or_name))
+    end
+end
+
+function make_type_array(types_or_names)
+    local types = {}
+    for i, v in pairs(types_or_names) do
+        types[i] = resolve_type_or_typename(v)
+        if types[i] == nil then
+            error("Invalid type or name", "type not found for", v)
+        end
+    end
+    return luanet.make_array(Type, types)
+end
+
 --- ########################
 --- ####### Generics #######
 --- ########################
 function get_generic_method(targetType, method_name, genericTypes)
-    local genericArgsArr = luanet.make_array(Type, genericTypes)
+    local genericArgsArr = make_type_array(genericTypes)
+    log_(LEVEL_VERBOSE, _text, "Searching for generic method", method_name, "with", #genericTypes, "generic args")
+    log_(LEVEL_VERBOSE, _array, genericArgsArr)
     local methods = targetType:GetMethods()
     for i = 0, methods.Length - 1 do
         local m = methods[i]
+        log_(LEVEL_VERBOSE, _text, "Checking method", m.Name,
+            "IsGenericMethodDefinition:", m.IsGenericMethodDefinition,
+            "GenericArgs:", m:GetGenericArguments().Length)
         if m.Name == method_name and m.IsGenericMethodDefinition and m:GetGenericArguments().Length == genericArgsArr.Length then
             return m:MakeGenericMethod(genericArgsArr)
         end
@@ -567,15 +593,6 @@ function require_ipc(ipc_signature, result_type, arg_types)
     end
     arg_types = default(arg_types, {})
     arg_types[#arg_types + 1] = default(result_type, 'System.Object')
-    for i, v in pairs(arg_types) do
-        if type(v) ~= 'string' then
-            error("Bad argument", "argument types should be strings")
-        end
-        arg_types[i] = Type.GetType(v)
-        if arg_types[i] == nil then
-            error("Bad type", i, "type not found", v)
-        end
-    end
     local method = get_generic_method(Svc.PluginInterface:GetType(), 'GetIpcSubscriber', arg_types)
     if method.Invoke == nil then
         error("GetIpcSubscriber not found", "No IPC subscriber for", #arg_types, "arguments")
@@ -610,6 +627,7 @@ function invoke_ipc(ipc_signature, ...)
         if not function_subscriber.HasFunction then
             error("IPC not ready", "signature:", ipc_signature, "function subscriber has no function")
         end
+        log_(LEVEL_DEBUG, _text, "invoking function IPC", ipc_signature, "with args", ...)
         local result = function_subscriber:InvokeFunc(...)
         if result == function_subscriber then
             error("Function IPC failed", "signature:", ipc_signature)
@@ -621,6 +639,7 @@ function invoke_ipc(ipc_signature, ...)
     if not action_subscriber.HasAction then
         error("IPC not ready", "signature:", ipc_signature, "action subscriber has no action")
     end
+    log_(LEVEL_DEBUG, _text, "invoking action IPC", ipc_signature, "with args", ...)
     local result = action_subscriber:InvokeAction(...)
     if result == action_subscriber then
         error("IPC failed", "signature:", ipc_signature)
@@ -631,7 +650,7 @@ function get_shared_data(tag, data_type)
     if shared_data_cache[tag] ~= nil then
         return shared_data_cache[tag]
     end
-    local method = get_generic_method(Svc.PluginInterface:GetType(), 'GetData', { Type.GetType(data_type) })
+    local method = get_generic_method(Svc.PluginInterface:GetType(), 'GetData', { data_type })
     local sig = luanet.make_array(Object, { tag })
     local so = method:Invoke(Svc.PluginInterface, sig)
     if so == sig then
@@ -1531,6 +1550,7 @@ end
 
 local QUESTY = 'Questionable'
 
+
 function _zone_has_unlocked_aetheryte()
     local zone = Svc.ClientState.TerritoryType
     local row = luminia_row_checked("TerritoryType", zone).Aetheryte.RowId
@@ -1577,6 +1597,10 @@ function questy_stop_blocking(interval)
     repeat wait(interval) until not IPC.Questionable.IsRunning()
     log_(LEVEL_DEBUG, _text, "Questy stopped, running multi mode")
     questy_reenable()
+end
+
+function questy_is_running()
+
 end
 
 local LIFESTREAM = 'Lifestream'
@@ -1665,6 +1689,142 @@ function glamourlog_entrust_all(block)
         glamourlog_block()
     end
     return true
+end
+
+local GNC = "GatherChill"
+local GNC_ITEMS = GNC .. ".GatherItems"
+local GNC_ITEM = GNC .. ".GatherItem"
+local GNC_BUSY = GNC .. ".IsBusy"
+local GNC_STOP = GNC .. ".Stop"
+local GNC_CAN_GATHER = GNC .. ".CanGather"
+
+local function get_map_allowance_time()
+    local UIState = cs_instance("FFXIVClientStructs.FFXIV.Client.Game.UI.UIState")
+
+    return UIState:GetNextMapAllowanceTimestamp()
+end
+
+local function has_map_allowances()
+    local next_map = get_map_allowance_time()
+    if next_map < 0 then
+        local UIState = cs_instance("FFXIVClientStructs.FFXIV.Client.Game.UI.UIState")
+        UIState:RequestResetTimestamps()
+        next_map = get_map_allowance_time()
+    end
+    return next_map < os.time(os.date("!*t"))
+end
+
+local function is_map_name(name)
+    return string.find(name, "Timeworn") and string.find(name, "Map")
+end
+
+local function gnc_can_gather_item(item_id)
+    require_ipc(GNC_CAN_GATHER, 'System.Boolean', { 'System.UInt32' })
+    if not invoke_ipc(GNC_CAN_GATHER, item_id) then
+        log_(LEVEL_DEBUG, _text, "GNC cannot gather item", item_id)
+        return false
+    end
+    local item = luminia_row_checked("Item", item_id)
+    if (item.IsUnique and Inventory.GetItemCount(item_id) > 0) then
+        log_(LEVEL_DEBUG, _text, "Cannot gather item", item_id,
+            "because it is unique and already in inventory")
+        return false
+    end
+    if is_map_name(item.Name) and not has_map_allowances() then
+        log_(LEVEL_DEBUG, _text, "Cannot gather item", item_id,
+            "because it is a map and map allowances are not available")
+        return false
+    end
+    return true
+end
+
+function gnc_gather_map()
+    if not has_map_allowances() then
+        log_(LEVEL_DEBUG, _text, "No map allowances available")
+        return
+    end
+    local party_maps = {
+        46185, --DT+
+        43557, --DT
+
+        39591, --EW+
+        36612, --EW
+
+        26745, --ShB
+
+        17836, --SB
+
+        12243  --HW
+    }
+
+    gnc_gather(party_maps)
+end
+
+function gnc_gather(items)
+    for _, value in ipairs(items) do
+        local item_id = value
+        local count = 1
+        if type(value) == "table" then
+            item_id = value[1]
+            count = value[2]
+        end
+        if gnc_can_gather_item(item_id) then
+            gnc_gather_one(item_id, count)
+        else
+            log_(LEVEL_DEBUG, _text, "Skipping item", item_id, "because it cannot be gathered")
+        end
+    end
+    --[[
+    local vt_ty = Type.GetType("System.ValueTuple")
+    local vt_arr_ty = Type.GetType("System.ValueTuple`2[System.UInt32,System.Int32][]")
+    local make_vt = get_generic_method(vt_ty, "Create", { 'System.UInt32', 'System.Int32' })
+    local c_items = {}
+    for _, item in ipairs(items) do
+        local tuple = make_vt:Invoke(vt_ty, luanet.make_array(Object, { item[1], item[2] }))
+        log_(LEVEL_DEBUG, _text, "adding item to gather list", tuple, "itemid:", item[1],
+            "count:", item[2], "type:", tuple:GetType())
+        table.insert(c_items, tuple)
+    end
+    require_ipc(GNC_ITEMS, 'System.Int32', { 'System.ValueTuple`2[System.UInt32,System.Int32][]' })
+    log_(LEVEL_DEBUG, _text, "creating array for", #c_items, "items")
+    log_(LEVEL_DEBUG, _table, c_items)
+    local vt_arr = Activator.CreateInstance(vt_arr_ty)
+    for i, item in ipairs(c_items) do
+        vt_arr:SetValue(item, i - 1)
+    end
+    log_(LEVEL_DEBUG, _array, vt_arr)
+    local res = invoke_ipc(GNC_ITEMS, vt_arr)
+    log_(LEVEL_DEBUG, _text, "GNC GatherItems returned", res)
+    wait_gnc_idle(max_time)
+    ]]
+end
+
+function gnc_gather_one(item_id, count, max_time)
+    count = default(count, 1)
+    require_ipc(GNC_ITEM, 'System.Boolean', { 'System.UInt32', 'System.Int32' })
+    local res = invoke_ipc(GNC_ITEM, item_id, count)
+    log_(LEVEL_DEBUG, _text, "GNC GatherItem returned", res)
+    wait_gnc_idle(max_time)
+end
+
+function wait_gnc_idle(max_wait)
+    require_ipc(GNC_BUSY, 'System.Boolean', {})
+    local ti = nil
+    if max_wait ~= nil then
+        ti = ResetTimeout()
+    end
+    repeat
+        if ti ~= nil then
+            CheckTimeout(max_wait, ti, "wait_gnc_idle timed out")
+        end
+        wait(1)
+        local busy = invoke_ipc(GNC_BUSY)
+    until not busy
+end
+
+function gnc_stop()
+    require_ipc(GNC_STOP, nil, {})
+    invoke_ipc(GNC_STOP)
 end
 --[[
 ================================================================================
@@ -1974,9 +2134,12 @@ function change_character(char, world)
 
     log_(LEVEL_DEBUG, _text, "Changing to character", target)
 
-    if Player.Entity.Name == char and luminia_row_checked("World", Player.Entity.HomeWorld).Name == world then
-        log_(LEVEL_DEBUG, _text, "Already on target character", target)
-        return
+    local ent = Player.Entity
+    if ent ~= nil then
+        if ent.Name == char and luminia_row_checked("World", ent.HomeWorld).Name == world then
+            log_(LEVEL_DEBUG, _text, "Already on target character", target)
+            return
+        end
     end
 
     lifestream_command_blocking(target)
@@ -2457,6 +2620,7 @@ function ResetTimeout()
     return os.clock()
 end
 
+local __LAST_CHECK_TIMEOUT_STATUS_REPORT = 0
 function CheckTimeout(max_duration, wait_info, ...)
     if wait_info == nil then
         error("wait_info is nil", "Must be initialized with ResetTimeout()", ...)
@@ -2466,6 +2630,12 @@ function CheckTimeout(max_duration, wait_info, ...)
     end
     if os.clock() > wait_info + max_duration then
         error("Max duration reached", ...)
+    end
+    if os.clock() - __LAST_CHECK_TIMEOUT_STATUS_REPORT > 30 then
+        log_(LEVEL_DEBUG, _text, "CheckTimeout currently blocked for", string.format("%.1f", os.clock() - wait_info),
+            "of up to", max_duration,
+            "for:", ...)
+        __LAST_CHECK_TIMEOUT_STATUS_REPORT = os.clock()
     end
 end
 
@@ -3259,14 +3429,14 @@ end
 
 -- Skipped import: inventory_buddy.lua
 
-local fixed_members = { "Graha", "Yshtola" } -- allrounder + DPS
-local support_fill = "Krile"                 -- if youre support add another DPS Graha fills the other support role
-local dps_fill = "Thancred"                  -- if youre dps add tank and Graha fills healer
+local fixed_members = { "Graha", "Yshtola" } -- all-rounder + DPS
+local support_fill = "Krile"                 -- if you're support add another DPS Graha fills the other support role
+local dps_fill = "Thancred"                  -- if you're dps add tank and Graha fills healer
 
 local duty_blacklist = {}
 function reset_blacklist()
     duty_blacklist = {
-        --447, -- Limitless Blue, doesnt touch the hookshots, should work now with the path
+        --447, -- Limitless Blue, doesn't touch the hookshots, should work now with the path
         577, -- P1T6 ex, no module support, falls off the platform
         --720, -- emanation ex, no module support, sometimes works, depends if the vril mech is used too fast
         748, -- Phantom train, gets caught by the ghosties and gets stuck
@@ -3327,13 +3497,13 @@ function get_wt()
         error("AlreadyHaveWT",
             "Weekly Bingo Journal already exists and is not expired, turn in first")
     end
-
+    local ti = ResetTimeout()
     repeat
         local entity = get_closest_entity("Khloe Aliapoh", true)
         entity:SetAsTarget()
         entity:Interact()
         wait(.1)
-        CheckTimeout(2, ti, "Talking to Khloe Aliapoh didnt work")
+        CheckTimeout(2, ti, "Talking to Khloe Aliapoh didn't work")
         wait(.1)
     until IsAddonReady("Talk") or IsAddonReady("SelectString")
 
@@ -3364,6 +3534,7 @@ function wt_duty()
                 log_(LEVEL_INFO, _text, "Bingo cell", i, "not supported type", duty.Data, '-', wt_item_name(duty))
             else
                 -- try to do the duty
+                log_(LEVEL_VERBOSE, _text, "Bingo cell", i, "type", duty.Type, "selected duty", duty.Data, '-', content)
                 local instance_id = content.TerritoryType.RowId
                 local type, unsync = wt_duty_type(content)
                 if duty_executable(content) then
@@ -3383,22 +3554,22 @@ end
 function run_content(type, unsync, instance_id, validate)
     for_wt = default(for_wt, true)
     local pre_validation = validate()
-    local s = os.clock()
-    repeat
-        IPC.AutoDuty.Stop()
-        InstancedContent.LeaveCurrentContent()
-        if os.clock() - s > 60 then
-            log_(LEVEL_ERROR, _text, "Failed to queue instance", instance_id, "blacklisting it.")
-            table.insert(duty_blacklist, instance_id)
-            return
-        end
-        setup_content(type, unsync)
-        IPC.AutoDuty.Run(instance_id, 1, false)
-        local c = os.clock()
-        repeat
-            wait(1)
-        until Svc.ClientState.TerritoryType == instance_id or os.clock() - c > 15
-    until Svc.ClientState.TerritoryType == instance_id
+    --local s = os.clock()
+    --repeat
+    --    IPC.AutoDuty.Stop()
+    --    InstancedContent.LeaveCurrentContent()
+    --    if os.clock() - s > 60 then
+    --        log_(LEVEL_ERROR, _text, "Failed to queue instance", instance_id, "blacklisting it.")
+    --        table.insert(duty_blacklist, instance_id)
+    --        return
+    --    end
+    setup_content(type, unsync)
+    IPC.AutoDuty.Run(instance_id, 1, false)
+    --    local c = os.clock()
+    --    repeat
+    --        wait(1)
+    --    until Svc.ClientState.TerritoryType == instance_id or os.clock() - c > 15
+    --until Svc.ClientState.TerritoryType == instance_id
     repeat
         wait(1)
     until IPC.AutoDuty.IsStopped()
@@ -3413,14 +3584,14 @@ function run_content(type, unsync, instance_id, validate)
 end
 
 function setup_content(type, unsync)
-    IPC.AutoDuty.SetConfig("autoDutyModeEnum", "Looping")
+    IPC.AutoDuty.SetConfig("Meta.AutoDutyModeEnum", "Looping")
     IPC.AutoDuty.SetConfig("leveling", "None")
     if type == "Dungeons" and unsync then
-        IPC.AutoDuty.SetConfig("dutyModeEnum", "Regular")
-        IPC.AutoDuty.SetConfig("Unsynced", "True")
+        IPC.AutoDuty.SetConfig("Meta.DutyModeEnum", "Regular")
+        IPC.AutoDuty.SetConfig("Meta.Unsynced", "True")
     elseif type == "Dungeons" and not unsync then
-        IPC.AutoDuty.SetConfig("Unsynced", "False")
-        IPC.AutoDuty.SetConfig("dutyModeEnum", "Trust")
+        IPC.AutoDuty.SetConfig("Meta.Unsynced", "False")
+        IPC.AutoDuty.SetConfig("Meta.DutyModeEnum", "Trust")
         local command = String[4]
         command[0] = "set"
         command[1] = fixed_members[1]
@@ -3434,11 +3605,11 @@ function setup_content(type, unsync)
         log_(LEVEL_INFO, _array, command)
         IPC.AutoDuty.SetConfig("SelectedTrustMembers", command)
     elseif type == "Raids" and unsync then
-        IPC.AutoDuty.SetConfig("dutyModeEnum", "Raid")
-        IPC.AutoDuty.SetConfig("Unsynced", "True")
+        IPC.AutoDuty.SetConfig("Meta.DutyModeEnum", "Raid")
+        IPC.AutoDuty.SetConfig("Meta.Unsynced", "True")
     elseif type == "Trials" and unsync then
-        IPC.AutoDuty.SetConfig("dutyModeEnum", "Trial")
-        IPC.AutoDuty.SetConfig("Unsynced", "True")
+        IPC.AutoDuty.SetConfig("Meta.DutyModeEnum", "Trial")
+        IPC.AutoDuty.SetConfig("Meta.Unsynced", "True")
     else
         error("NotImplemented", "Duty type", type, unsync, "not configured")
     end
@@ -3452,7 +3623,7 @@ function duty_executable(content)
             unsync)
         return false
     elseif type == "Trials" and content.ClassJobLevelRequired > 70 then
-        log_(LEVEL_DEBUG, _text, "Not supported", content.Name, "type", type, "dont work well above level 70 but needs",
+        log_(LEVEL_DEBUG, _text, "Not supported", content.Name, "type", type, "don't work well above level 70 but needs",
             content.ClassJobLevelRequired)
         return false
     elseif not IPC.AutoDuty.ContentHasPath(instance_id) then
@@ -3475,7 +3646,7 @@ end
 
 function get_content_row(content_id)
     local duty = Excel.GetRow("TerritoryType", content_id)
-    if duty == nil then
+    if duty == nil or duty.ContentFinderCondition.RowId == 0 then
         return error("InvalidDuty", "no duty with territory ID", content_id)
     end
     return duty.ContentFinderCondition
@@ -3489,7 +3660,7 @@ function wt_pick_high_level_duty(level)
         return get_content_row(742) --Hell's Lid
     elseif level == 90 then
         --return get_content_row(973)  --The Dead Ends, not stable, first boss has mechanic requiring 2 players
-        --return get_content_row(976)  --Smileton, no bossmod support
+        --return get_content_row(976)  --Smileton, no boss mod support
         return get_content_row(1070) --The Fell Court of Troia
     elseif level == 100 then
         return get_content_row(1266) --The Underkeep
@@ -3498,10 +3669,11 @@ function wt_pick_high_level_duty(level)
 end
 
 function wt_pick_leveling_duty(level)
+    log_(LEVEL_VERBOSE, _text, "Picking leveling duty for level", level)
     if level == 1 then
         return get_content_row(1040) -- Haukke Manor
     elseif level == 51 then
-        return get_content_row(434)  -- Dusk Vigil
+        return get_content_row(1366) -- Dusk Vigil
     elseif level == 81 then
         return get_content_row(952)  -- Tower of Zot
     end
@@ -3561,10 +3733,10 @@ function raid_id_to_duty(raid_id)
     error("NotImplemented", "Raid", raid_id, "is not implemented")
 end
 
--- I dont think they use most of these anymore, so just crash and implement it when they come up.
+-- I don't think they use most of these anymore, so just crash and implement it when they come up.
 function wt_pick_duty(duty)
     if duty.Type == 0 then
-        -- Specicfic duty, Data == duty_id
+        -- Specific duty, Data == duty_id
         return get_duty_row(duty.Data)
     elseif duty.Type == 1 then
         -- X0 dungeons, Data == X0
